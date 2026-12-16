@@ -175,7 +175,7 @@ _RENAME_EACH = RENAME_NOTE.replace("The helper's name", "Each stage's helper nam
     "rename it", "rename each one"
 )
 #: The placeholder ``helper_naming.placeholder_names`` writes, in any casing.
-_PLACEHOLDER = re.compile(r"_?[eE]xtracted_?[hH]elper_?\d*")
+_PLACEHOLDER = re.compile(r"_?extracted[_-]?helper[_-]?\d*", re.IGNORECASE)
 
 
 def _rename_note(plan: Mapping[str, Any], helpers: int) -> str | None:
@@ -207,10 +207,17 @@ def _extract_step(
         if anchors
         else f"lines {where['start']}-{where['end']} of `{host}`"
     )
+    them = "it" if anchors else "them"
     text = (
         f"Move {lines} into a new helper `{name}` in the same scope, and replace "
-        f"{'it' if anchors else 'them'} with one call to it."
+        f"{them} with one call to it."
     )
+    place = _dict(symbol.get("place_after"))
+    if symbol.get("kind") == "paragraph" and place.get("name"):
+        text = (
+            f"Move {lines} into a new paragraph `{name}` after `{place['name']}`, and "
+            f"replace {them} with `PERFORM {name}`."
+        )
     if note:
         text += " " + note
     return _step(

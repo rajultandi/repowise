@@ -1,0 +1,763 @@
+"""Extract Paragraph: Extract Method's spans and placement for COBOL.
+
+A COBOL paragraph takes no arguments and returns nothing: every paragraph of a
+program reads and writes the same WORKING-STORAGE, so a span lifted into a new
+paragraph and replaced by ``PERFORM`` it needs no signature and no dataflow.
+What it needs instead is control flow, which this module proves from the
+tree (``complexity/cobol.py`` reads the same flat sibling statements).
+
+**The span.** A run of whole statements at one nesting level of a flagged
+procedure: one ``IF`` / ``EVALUATE`` / ``SEARCH`` / inline ``PERFORM`` with its
+scope terminator, the body of an ``IF`` branch, ``WHEN`` arm or ``AT END`` /
+``INVALID KEY`` handler, or a run of the blocks its author kept together (no
+blank or comment line between them) at that level. Inside a scope no period
+may fall in the span, since it would end the enclosing sentence; at the top a
+span may hold whole sentences. It may not start on an ``ELSE``, ``WHEN`` or
+handler, nor end just before a handler of its own last statement. It holds no
+``GO TO``, ``ALTER``, ``EXIT``, ``GOBACK``, ``STOP RUN`` or ``NEXT
+SENTENCE``, no ``EXEC CICS RETURN`` / ``XCTL`` / ``ABEND``, and no ``COPY``
+(the member's text is not read, so its flow is unknown). Where a program
+routes conditions by label (``EXEC CICS HANDLE`` with a label, ``EXEC SQL
+WHENEVER ... GO TO``), a span with an ``EXEC`` command that could jump to that
+label stays put: an abandoned ``PERFORM`` would change where control goes
+next. A span that is one of three or more near-identical blocks (the rows of a
+screen table) is not offered: one row lifted out is not the fix, a table loop
+is.
+
+**Where the paragraph goes.** Inserting a paragraph changes flow when control
+can run off the end of the one before it. A boundary after procedure ``P``
+takes the new paragraph only when ``P`` ends in an unconditional transfer
+(``GOBACK``, ``STOP RUN``, ``EXIT PROGRAM``, ``GO TO``, ``EXEC CICS RETURN`` /
+``XCTL`` / ``ABEND``), or when nothing falls through ``P`` (it is not on a
+fall-through chain from the program's entry, a ``GO TO`` / ``ALTER`` /
+``HANDLE`` target, or code a ``COPY`` brings in) and no ``PERFORM ... THRU``
+range runs on past it. In a program with sections the new paragraph is never
+the last of a section, which would move the section's end. The nearest such
+boundary at or after the host is preferred, else the nearest before it.
+Ceilings: a ``PERFORM`` range whose end sits in a copybook makes every boundary
+after its start unsafe; ``DECLARATIVES`` and ``ENTRY`` keep the whole program
+out.
+
+The chosen span is offered through Extract Method's own gates (``_choose``),
+so the offer rule, the impact and the anchors are the same as every other
+language's. Plans are ``medium`` confidence: the copybooks a program includes
+are not read, so the placement proof is as strong as the visible text.
+"""
+
+from __future__ import annotations
+
+import difflib
+import re
+from bisect import bisect_right
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from ....ingestion.cobol import code_view
+from ....ingestion.cobol.statements import ExecBlock, copy_statements, exec_blocks
+from ..complexity.cobol import (
+    _CLOSERS,
+    _HANDLER,
+    _HANDLERS,
+    _HEADERS,
+    _NOT_HANDLERS,
+    _STATEMENT,
+    _label,
+    _measure,
+    _performs,
+    _procedure_divisions,
+    _procedures,
+    _program_name,
+    _Ranges,
+)
+from ..dataflow.gating import is_flagged
+from ..dataflow.parsing import parse_source
+from ..dataflow.slice import Extraction
+from .anchors import Scope, Source
+
+if TYPE_CHECKING:
+    from tree_sitter import Node
+
+#: Nodes a span may not start on: they belong to the statement around them.
+_STRUCTURAL = frozenset(
+    {"else_header", "else_if_header", "when", "when_other", "period", "."}
+    | _HANDLERS
+    | _NOT_HANDLERS
+    | set(_CLOSERS)
+)
+#: Statements that leave the span other than by falling off its end.
+_JUMPS = frozenset(
+    {
+        "goto_statement",
+        "alter_statement",
+        "exit_statement",
+        "goback_statement",
+        "stop_statement",
+        "next_sentence_statement",
+    }
+)
+#: ``EXEC CICS`` commands that end the program's turn, as ``GOBACK`` does.
+_CICS_TERMINATORS = frozenset({"RETURN", "XCTL", "ABEND"})
+#: Nodes that open a body whose statements are a container of their own.
+_ARM_OPENERS = frozenset(
+    {"if_header", "else_header", "else_if_header", "when", "when_other"} | _HANDLERS | _NOT_HANDLERS
+)
+_PERIODS = frozenset({"period", "."})
+#: Near-identical blocks: three or more at this similarity are a table's rows.
+_REPEAT_SIMILARITY = 0.8
+_REPEAT_COUNT = 3
+_DIGITS = re.compile(r"\d+")
+_PAREN_WORD = re.compile(r"\(\s*([A-Z0-9][A-Z0-9-]*)\s*\)", re.IGNORECASE)
+_RESP = re.compile(r"\b(?:RESP|NOHANDLE)\b", re.IGNORECASE)
+#: Why a flagged procedure got no plan (``extract_method.REFUSED_DETAIL``).
+REFUSED_COPYBOOK = "copybook_procedure"
+REFUSED_PLACEMENT = "no_safe_placement"
+REFUSED_REPEATED = "repeated_blocks"
+
+
+@dataclass
+class _Program:
+    """One procedure division: its headers, ranges, the text facts spans and
+    placement read, and the new paragraph names already claimed."""
+
+    name: str
+    ranges: _Ranges
+    lines: list[str]
+    source: Source
+    execs: list[ExecBlock]
+    copy_lines: frozenset[int]
+    label_jumps: bool
+    sql_whenever: bool
+    closed: bool
+    #: The line of each header, by header index.
+    rows: list[int] = field(default_factory=list)
+    #: Header index -> (name, last line) of each procedure, -1 the leading statements.
+    ends: dict[int, tuple[str, int]] = field(default_factory=dict)
+    sealed: list[int] = field(default_factory=list)
+    taken: set[str] = field(default_factory=set)
+
+
+@dataclass(frozen=True)
+class CobolProcedure:
+    """A flagged paragraph or section, in the shape Extract Method reads."""
+
+    name: str
+    start_line: int
+    end_line: int
+    ccn: int
+    nloc: int
+    index: int
+    body: tuple[Any, ...]
+    program: _Program
+    fn_node: Any = None
+
+
+@dataclass(frozen=True)
+class Placement:
+    """The procedure the new paragraph goes after, and its last line."""
+
+    after: str
+    line: int
+
+
+# -- the procedures ------------------------------------------------------------
+
+
+def flagged_procedures(abs_path: str, source: bytes | None) -> list[CobolProcedure]:
+    """The file's procedures a size marker can flag (``gating.is_flagged``),
+    in source order, each with its program's facts."""
+    if source is None:
+        return []
+    parsed = parse_source(abs_path, "cobol", source)
+    if parsed is None:
+        return []
+    root, _ = parsed
+    code = code_view(source)
+    lines = code.split("\n")
+    text = source.decode("utf-8", errors="replace")
+    raw = Source(text, text.split("\n"))
+    execs = exec_blocks(code)
+    copies = [c.line for c in copy_statements(code) if not c.include]
+    out: list[CobolProcedure] = []
+    for division in _procedure_divisions(root):
+        procedures = _procedures(division)
+        program = _program(division, procedures, lines, raw, execs, copies)
+        for name, header, body in procedures:
+            measured = _measure(name, header, body, lines)
+            if not is_flagged(ccn=measured.ccn, nloc=measured.nloc):
+                continue
+            out.append(
+                CobolProcedure(
+                    name=name,
+                    start_line=measured.start_line,
+                    end_line=measured.end_line,
+                    ccn=measured.ccn,
+                    nloc=measured.nloc,
+                    index=program.ranges.at(header),
+                    body=tuple(body),
+                    program=program,
+                )
+            )
+    out.sort(key=lambda p: p.start_line)
+    return out
+
+
+def _program(
+    division: Node,
+    procedures: list[tuple[str, Node, list[Node]]],
+    lines: list[str],
+    source: Source,
+    execs: list[ExecBlock],
+    copies: list[int],
+) -> _Program:
+    first, last = division.start_point[0] + 1, division.end_point[0] + 1
+    mine = [e for e in execs if first <= e.line <= last]
+    program = _Program(
+        name=_program_name(division),
+        ranges=_Ranges(division),
+        lines=lines,
+        source=source,
+        execs=mine,
+        copy_lines=frozenset(n for n in copies if first <= n <= last),
+        label_jumps=any(_handles_label(e) for e in mine) or any(_whenever_jumps(e) for e in mine),
+        sql_whenever=any(_cics_verb(e) == "WHENEVER" for e in mine if e.kind == "SQL"),
+        closed=_closed(division),
+        rows=[c.start_point[0] + 1 for c in division.named_children if c.type in _HEADERS],
+    )
+    program.taken = {name for name, _, _ in program.ranges.order}
+    if program.name and not program.closed:
+        program.sealed = _sealed(program, division, procedures)
+    return program
+
+
+def _closed(division: Node) -> bool:
+    """``DECLARATIVES`` or an ``ENTRY`` point: flow this module does not follow."""
+    text = (division.text or b"").upper()
+    return b"DECLARATIVES" in text or re.search(rb"(?<![\w-])ENTRY\s+['\"]", text) is not None
+
+
+def _cics_verb(block: ExecBlock) -> str:
+    words = block.body.split()
+    return words[0].upper() if words else ""
+
+
+def _handles_label(block: ExecBlock) -> bool:
+    """``EXEC CICS HANDLE CONDITION / AID / ABEND`` naming a label to jump to."""
+    return (
+        block.kind == "CICS"
+        and _cics_verb(block) == "HANDLE"
+        and _PAREN_WORD.search(block.body) is not None
+    )
+
+
+def _whenever_jumps(block: ExecBlock) -> bool:
+    return (
+        block.kind == "SQL"
+        and _cics_verb(block) == "WHENEVER"
+        and re.search(r"\bGO\s*TO\b", block.body, re.IGNORECASE) is not None
+    )
+
+
+# -- the scope walk --------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Walk:
+    """Per node of a body: the depth before it, the lowest depth while it runs
+    and the depth after it (open scopes, as ``complexity/cobol.py`` reads them)."""
+
+    before: list[int]
+    low: list[int]
+    after: list[int]
+
+
+def _walk(body: tuple[Any, ...] | list[Any]) -> _Walk:
+    stack: list[str] = []
+    before: list[int] = []
+    low: list[int] = []
+    after: list[int] = []
+    verb = ""
+    for node in body:
+        kind = node.type
+        before.append(len(stack))
+        if kind.endswith(_STATEMENT):
+            verb = kind[: -len(_STATEMENT)].upper()
+        low.append(_apply(stack, kind, verb))
+        after.append(len(stack))
+    return _Walk(before, low, after)
+
+
+def _pop_to(stack: list[str], owners: frozenset[str] | set[str], *, keep: bool) -> int:
+    """Pop to the innermost scope in *owners* (kept, or popped with *keep*
+    False); the lowest depth reached, or -1 when no such scope is open."""
+    for i in range(len(stack) - 1, -1, -1):
+        if stack[i] in owners:
+            del stack[i + 1 if keep else i :]
+            return len(stack)
+    return -1
+
+
+def _apply(stack: list[str], kind: str, verb: str) -> int:
+    """Apply one node to *stack*; the lowest depth it reached (-1: malformed)."""
+    if kind in _PERIODS:
+        stack.clear()
+        return 0
+    if kind in ("if_header", "else_header", "else_if_header"):
+        low = len(stack) if kind == "if_header" else _pop_to(stack, {"IF"}, keep=True)
+        if kind == "else_if_header":
+            stack.append("ARM")
+            stack.append("IF")
+        stack.append("IF" if kind == "if_header" else "ARM")
+        if kind == "if_header":
+            stack.append("ARM")
+        return low
+    if kind in ("when", "when_other"):
+        low = _pop_to(stack, {"EVAL", "SEARCH"}, keep=True)
+        stack.append("ARM")
+        return low
+    if kind in ("evaluate_header", "search_statement", "perform_statement_loop"):
+        stack.append({"evaluate_header": "EVAL", "search_statement": "SEARCH"}.get(kind, "LOOP"))
+        return len(stack) - 1
+    if kind in _HANDLERS or kind in _NOT_HANDLERS:
+        return _handler(stack, kind, verb)
+    if kind in _CLOSERS:
+        opener = _CLOSERS[kind]
+        scope = {"if_header": "IF", "evaluate_header": "EVAL", "search_statement": "SEARCH"}.get(
+            opener, "LOOP" if opener == "perform_statement_loop" else opener
+        )
+        if scope in stack:
+            return _pop_to(stack, {scope}, keep=False)
+        return len(stack)
+    return len(stack)
+
+
+def _handler(stack: list[str], kind: str, verb: str) -> int:
+    """``AT END`` and the rest: an arm of an enclosing ``SEARCH``, else a body
+    of the statement before it; a ``NOT`` side replaces its handler's body."""
+    if stack and stack[-1] == "SEARCH":
+        low = _pop_to(stack, {"SEARCH"}, keep=True)
+        stack.append("ARM")
+        return low
+    scope = _HANDLER + verb
+    low = len(stack)
+    if kind in _NOT_HANDLERS and stack and stack[-1].startswith(_HANDLER):
+        stack.pop()
+        low = len(stack)
+    stack.append(scope)
+    return low
+
+
+# -- candidate spans -----------------------------------------------------------
+
+
+def _items(walk: _Walk, lo: int, base: int) -> list[tuple[int, int]]:
+    """The whole statements at depth *base* from node *lo* on, each the
+    smallest run that opens and closes there, until the level ends."""
+    items: list[tuple[int, int]] = []
+    i, n = lo, len(walk.before)
+    while i < n and walk.before[i] == base:
+        j = i
+        while j < n and walk.low[j] >= base and walk.after[j] != base:
+            j += 1
+        if j >= n or walk.low[j] < base:
+            break
+        items.append((i, j))
+        i = j + 1
+    return items
+
+
+def _containers(walk: _Walk, body: tuple[Any, ...]) -> list[list[tuple[int, int]]]:
+    """Each level's statements: the procedure's own, and every branch, arm and
+    handler body's."""
+    out = [_items(walk, 0, 0)]
+    for a, node in enumerate(body):
+        if node.type in _ARM_OPENERS and a + 1 < len(body):
+            items = _items(walk, a + 1, walk.after[a])
+            if items:
+                out.append(items)
+    return out
+
+
+def _end_row(program: _Program, node: Any) -> int:
+    """The 0-based last row of *node*: a masked ``EXEC`` block parses as a
+    ``CONTINUE`` on its first line, so its ``END-EXEC`` line is read off the text."""
+    row = node.end_point[0]
+    if node.type == "continue_statement":
+        for e in program.execs:
+            if e.line == node.start_point[0] + 1:
+                return max(row, e.end_line - 1)
+    return row
+
+
+def _separated(lines: list[str], end_row: int, start_row: int) -> bool:
+    """A blank or comment-only line between two statements (rows 0-based)."""
+    return any(not lines[r].strip() for r in range(end_row + 1, start_row) if r < len(lines))
+
+
+def _groups(
+    items: list[tuple[int, int]], body: tuple[Any, ...], lines: list[str]
+) -> list[tuple[int, int]]:
+    """*items* joined into the blocks their author kept together."""
+    groups: list[tuple[int, int]] = []
+    for i, j in items:
+        if groups and not _separated(
+            lines, body[groups[-1][1]].end_point[0], body[i].start_point[0]
+        ):
+            groups[-1] = (groups[-1][0], j)
+        else:
+            groups.append((i, j))
+    return groups
+
+
+def _runs(
+    items: list[tuple[int, int]], body: tuple[Any, ...], lines: list[str]
+) -> set[tuple[int, int]]:
+    """Every item alone, and every run of whole author blocks."""
+    runs = set(items)
+    groups = _groups(items, body, lines)
+    for a in range(len(groups)):
+        for b in range(a, len(groups)):
+            runs.add((groups[a][0], groups[b][1]))
+    return runs
+
+
+def _shape(body: tuple[Any, ...], i: int, j: int) -> list[str]:
+    """The block's words, upper-cased, digits as ``#``: rows differ by number."""
+    text = " ".join((body[k].text or b"").decode("utf-8", "replace") for k in range(i, j + 1))
+    return _DIGITS.sub("#", text.upper()).split()
+
+
+def _repeated(
+    containers: list[list[tuple[int, int]]], body: tuple[Any, ...]
+) -> dict[int, frozenset[tuple[int, int]]]:
+    """Items with two or more near-identical siblings, by container, keyed by
+    the first node of each item: a table's rows."""
+    out: dict[int, frozenset[tuple[int, int]]] = {}
+    for items in containers:
+        blocks = [(i, j) for i, j in items if j > i]
+        shapes = [_shape(body, i, j) for i, j in blocks]
+        family = set()
+        for x, sx in enumerate(shapes):
+            alike = 0
+            for y, sy in enumerate(shapes):
+                if x == y:
+                    continue
+                matcher = difflib.SequenceMatcher(None, sx, sy, autojunk=False)
+                if matcher.real_quick_ratio() >= _REPEAT_SIMILARITY and (
+                    matcher.ratio() >= _REPEAT_SIMILARITY
+                ):
+                    alike += 1
+            if alike + 1 >= _REPEAT_COUNT:
+                family.add(blocks[x])
+        if family:
+            frozen = frozenset(family)
+            for i, _ in family:
+                out[i] = frozen
+    return out
+
+
+def _splits_family(
+    i: int, j: int, repeated: dict[int, frozenset[tuple[int, int]]]
+) -> bool:
+    """Whether the run holds some but not all rows of a repeated family."""
+    for start, family in repeated.items():
+        if i <= start <= j and not all(i <= a and b <= j for a, b in family):
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class _Prefix:
+    """Running sums over a body: decision points per node, and code lines."""
+
+    points: list[int]
+    code: list[int]
+
+    def ccn(self, i: int, j: int) -> int:
+        return self.points[j + 1] - self.points[i]
+
+    def nloc(self, first_row: int, last_row: int) -> int:
+        return self.code[last_row + 1] - self.code[first_row]
+
+
+def _prefix(proc: CobolProcedure) -> _Prefix:
+    """CCN adds per node (``complexity/cobol.py`` charges each node alone), so
+    a span's decision points are a difference of running sums."""
+    points = [0]
+    lines = proc.program.lines
+    for node in proc.body:
+        points.append(points[-1] + _measure("", node, [node], lines).ccn - 1)
+    code = [0]
+    for line in lines:
+        code.append(code[-1] + (1 if line.strip() else 0))
+    return _Prefix(points, code)
+
+
+def paragraph_spans(proc: CobolProcedure, refused: set[str]) -> list[Extraction]:
+    """The spans of *proc* a paragraph can take, best first (most decision
+    points, then most code lines), as Extract Method ranks its own. Why a
+    span was dropped goes in *refused*."""
+    body = proc.body
+    walk = _walk(body)
+    containers = _containers(walk, body)
+    repeated = _repeated(containers, body)
+    prefix = _prefix(proc)
+    out: dict[tuple[int, int], Extraction] = {}
+    for items in containers:
+        for i, j in _runs(items, body, proc.program.lines):
+            if (i, j) in out or not _movable(proc, walk, i, j):
+                continue
+            if _splits_family(i, j, repeated):
+                if prefix.ccn(i, j) >= 2:
+                    refused.add(REFUSED_REPEATED)
+                continue
+            first, last = body[i].start_point[0], _end_row(proc.program, body[j])
+            out[(i, j)] = Extraction(
+                start_line=first + 1,
+                end_line=last + 1,
+                params=(),
+                returns=(),
+                slice_nloc=prefix.nloc(first, last),
+                ccn_removed=prefix.ccn(i, j),
+            )
+    return sorted(out.values(), key=lambda x: (-x.ccn_removed, -x.slice_nloc, x.start_line))
+
+
+def _movable(proc: CobolProcedure, walk: _Walk, i: int, j: int) -> bool:
+    """Whether nodes *i*..*j* can leave for a paragraph of their own."""
+    body, program = proc.body, proc.program
+    if body[i].type in _STRUCTURAL:
+        return False
+    if j + 1 < len(body) and body[j + 1].type in (_HANDLERS | _NOT_HANDLERS):
+        return False
+    # Whole lines: the call replaces them, so nothing else may share them.
+    if body[i].start_point[0] + 1 == proc.start_line:
+        return False
+    if i > 0 and body[i - 1].end_point[0] == body[i].start_point[0]:
+        return False
+    end = _end_row(program, body[j])
+    if j + 1 < len(body) and body[j + 1].start_point[0] <= end:
+        return False
+    if any(body[k].type in _JUMPS for k in range(i, j + 1)):
+        return False
+    if any(_next_sentence(body[k]) for k in range(i, j + 1)):
+        return False
+    first, last = body[i].start_point[0] + 1, end + 1
+    if any(first <= n <= last for n in program.copy_lines):
+        return False
+    return all(_exec_movable(program, e) for e in program.execs if first <= e.line <= last)
+
+
+def _next_sentence(node: Any) -> bool:
+    return re.search(rb"\bNEXT\s+SENTENCE\b", (node.text or b"").upper()) is not None
+
+
+def _exec_movable(program: _Program, block: ExecBlock) -> bool:
+    verb = _cics_verb(block)
+    if block.kind == "CICS":
+        if verb in _CICS_TERMINATORS:
+            return False
+        # A routed condition jumps to its label out of the PERFORM.
+        return not (program.label_jumps and not _RESP.search(block.body))
+    if block.kind == "SQL":
+        # WHENEVER governs the statements after it in the text, not in flow.
+        return verb != "WHENEVER" and not (program.sql_whenever or program.label_jumps)
+    return True
+
+
+# -- placement -----------------------------------------------------------------
+
+
+def _terminal(program: _Program, body: list[Any]) -> bool:
+    """Whether a procedure's last statement, outside any scope, always
+    transfers control away."""
+    at = max((k for k, n in enumerate(body) if n.type not in _PERIODS), default=None)
+    if at is None or _walk(body).before[at] != 0:
+        return False
+    last = body[at]
+    kind = last.type
+    text = " ".join((last.text or b"").decode("utf-8", "replace").upper().split())
+    if kind in ("goback_statement", "stop_statement"):
+        return True
+    if kind == "exit_statement":
+        return "PROGRAM" in text
+    if kind == "goto_statement":
+        return "DEPENDING" not in text
+    if kind == "continue_statement":
+        row = last.start_point[0] + 1
+        return any(
+            e.line == row and e.kind == "CICS" and _cics_verb(e) in _CICS_TERMINATORS
+            for e in program.execs
+        )
+    return False
+
+
+def _sealed(
+    program: _Program, division: Node, procedures: list[tuple[str, Node, list[Node]]]
+) -> list[int]:
+    """Header indices a new paragraph may follow (see the module doc)."""
+    ranges = program.ranges
+    count = len(ranges.order)
+    terminal: dict[int, bool] = {}
+    for name, header, body in procedures:
+        at = ranges.at(header)
+        terminal[at] = _terminal(program, body)
+        program.ends[at] = (name, _end_row(program, body[-1]) + 1)
+    reached = _fall_through(program, procedures, terminal)
+    unsafe = _range_overrun(ranges, division)
+    sections = any(kind == "section_header" for _, kind, _ in ranges.order)
+    sealed = []
+    for i in range(count):
+        if i not in program.ends or i in unsafe or _copy_after(program, i):
+            continue
+        # Inside a PERFORM ... THRU range even a terminal procedure is a poor
+        # home: the range would hold a paragraph it never runs.
+        if ranges.bound.get(i, i) > i or (not terminal.get(i) and i in reached):
+            continue
+        if sections and not (
+            i + 1 < count
+            and ranges.order[i + 1][1] == "paragraph_header"
+            and ranges.order[i + 1][2] == ranges.order[i][2]
+        ):
+            continue
+        sealed.append(i)
+    return sealed
+
+
+def _copy_after(program: _Program, i: int) -> bool:
+    """A COPY between procedure *i*'s last statement and the next header: the
+    member's text may continue the procedure."""
+    end = program.ends[i][1]
+    limit = program.rows[i + 1] if i + 1 < len(program.rows) else len(program.lines) + 1
+    return any(end < n < limit for n in program.copy_lines)
+
+
+def _fall_through(
+    program: _Program,
+    procedures: list[tuple[str, Node, list[Node]]],
+    terminal: dict[int, bool],
+) -> set[int]:
+    """Procedures control can run off the end of: those on a chain from the
+    program's entry, a jump target, or a COPY's text, up to a terminal one."""
+    ranges = program.ranges
+    count = len(ranges.order)
+    starts = {-1 if -1 in terminal else 0}
+    for _, header, body in procedures:
+        at = ranges.at(header)
+        for node in body:
+            starts |= _jump_targets(ranges, header, at, node)
+    for e in program.execs:
+        if _handles_label(e):
+            for word in _PAREN_WORD.findall(e.body):
+                starts.update(ranges.where.get(word.upper(), []))
+    for row in program.copy_lines:
+        starts.add(next((i for i, r in enumerate(program.rows) if r > row), count))
+    reached: set[int] = set()
+    for start in starts:
+        i = start
+        while i < count and i not in reached:
+            reached.add(i)
+            if terminal.get(i):
+                break
+            i += 1
+    return reached
+
+
+def _jump_targets(ranges: _Ranges, header: Node, at: int, node: Node) -> set[int]:
+    """Headers a ``GO TO`` or ``ALTER`` sends control to, apart from a jump
+    forward to its own range's exit."""
+    if node.type not in ("goto_statement", "alter_statement"):
+        return set()
+    labels = [_label(c) for c in node.named_children if c.type == "label"]
+    if (
+        node.type == "goto_statement"
+        and len(labels) == 1
+        and b"DEPENDING" not in (node.text or b"").upper()
+        and ranges.exits_to(header, labels[0])
+    ):
+        return set()
+    found = {ranges.find(*label, at=at) for label in labels}
+    return {i for i in found if i is not None}
+
+
+def _range_overrun(ranges: _Ranges, division: Node) -> set[int]:
+    """Headers a ``PERFORM ... THRU`` may run past because one end of it is
+    not in this text (a copybook paragraph): all from its start on, or all
+    before its end."""
+    count = len(ranges.order)
+    unsafe: set[int] = set()
+    for perform in _performs(division):
+        labels = [_label(c) for c in perform.named_children if c.type == "label"]
+        if len(labels) < 2:
+            continue
+        at = bisect_right(ranges.starts, perform.start_byte) - 1
+        start = ranges.find(*labels[0], at=at)
+        end = ranges.find(*labels[-1], at=at if start is None else start)
+        if start is not None and end is None:
+            unsafe.update(range(start, count))
+        elif start is None and end is not None:
+            unsafe.update(range(0, end))
+    return unsafe
+
+
+def placement(proc: CobolProcedure) -> Placement | None:
+    """Where the new paragraph goes: after the nearest safe procedure at or
+    after *proc*, else before it; None when the program has no safe place."""
+    program = proc.program
+    if not program.sealed:
+        return None
+    after = [i for i in program.sealed if i >= proc.index]
+    i = after[0] if after else program.sealed[-1]
+    name, line = program.ends[i]
+    return Placement(name, line)
+
+
+def claim_name(proc: CobolProcedure, names: Iterable[str]) -> str | None:
+    """The first of *names* no procedure of the program uses, claimed."""
+    taken = proc.program.taken
+    for name in names:
+        if name.upper() not in taken:
+            taken.add(name.upper())
+            return name
+    return None
+
+
+def paragraph_scope(proc: CobolProcedure) -> Scope:
+    """*proc*'s lines in its file, for the span's text anchors."""
+    source = proc.program.source
+    rows = source.rows[proc.start_line - 1 : proc.end_line]
+    return Scope(source, proc.start_line, proc.end_line, "\n".join(rows))
+
+
+def refusal(proc: CobolProcedure) -> str | None:
+    """Why no paragraph can be written for *proc* at all: a procedure copybook
+    has no program to place it in, or the program no safe place."""
+    if not proc.program.name:
+        return REFUSED_COPYBOOK
+    if placement(proc) is None:
+        return REFUSED_PLACEMENT
+    return None
+
+
+def ends_sentence(proc: CobolProcedure, extraction: Extraction) -> bool:
+    """Whether the span's last statement is a period, which its PERFORM keeps."""
+    last = next(
+        (n for n in reversed(proc.body) if n.end_point[0] + 1 == extraction.end_line), None
+    )
+    return last is not None and last.type in _PERIODS
+
+
+__all__ = [
+    "REFUSED_COPYBOOK",
+    "REFUSED_PLACEMENT",
+    "REFUSED_REPEATED",
+    "CobolProcedure",
+    "Placement",
+    "claim_name",
+    "ends_sentence",
+    "flagged_procedures",
+    "paragraph_scope",
+    "paragraph_spans",
+    "placement",
+    "refusal",
+]

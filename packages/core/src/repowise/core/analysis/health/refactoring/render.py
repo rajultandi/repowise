@@ -63,6 +63,7 @@ _FAMILY: dict[str, str] = {
     "rust": "rust",
     "cpp": "cpp",
     "c": "cpp",
+    "cobol": "cobol",
 }
 #: Languages whose signatures need every type written.
 _TYPED = frozenset({"go", "java", "apex", "rust", "cpp"})
@@ -165,7 +166,7 @@ def render(shape: HelperShape) -> Rendered | None:
     a function would not have, so a function header would be a confident
     wrong spec."""
     family = _FAMILY.get(shape.language)
-    if family is None or shape.kind not in ("method", "function"):
+    if family is None or shape.kind not in ("method", "function", "paragraph"):
         return None
     sig, call = _RENDERERS[family]
     notes = list(_notes(shape, family))
@@ -448,6 +449,8 @@ _RENDERERS = {
     "apex": (_java_sig, _apex_call),
     "rust": (_rust_sig, _rust_call),
     "cpp": (_cpp_sig, _cpp_call),
+    # A COBOL paragraph shares WORKING-STORAGE: a header, and PERFORM for a call.
+    "cobol": (lambda s: f"{_name(s)}.", lambda s: f"PERFORM {_name(s)}"),
 }
 
 
