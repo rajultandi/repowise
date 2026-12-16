@@ -992,6 +992,7 @@ _RUNNER_FILE_NAMES: frozenset[str] = frozenset(
         "pyproject.toml",
         "setup.cfg",
         "package.json",
+        "bundleconfig.json",  # ASP.NET's bundler: the scripts each bundle is built from
         ".gitlab-ci.yml",
         ".pre-commit-config.yaml",
     }
