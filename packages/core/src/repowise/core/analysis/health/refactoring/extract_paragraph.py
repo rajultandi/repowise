@@ -61,6 +61,7 @@ from ..complexity.cobol import (
     _HANDLERS,
     _HEADERS,
     _NOT_HANDLERS,
+    _has_option,
     _STATEMENT,
     _label,
     _measure,
@@ -113,6 +114,18 @@ _RESP = re.compile(r"\b(?:RESP|NOHANDLE)\b", re.IGNORECASE)
 REFUSED_COPYBOOK = "copybook_procedure"
 REFUSED_PLACEMENT = "no_safe_placement"
 REFUSED_REPEATED = "repeated_blocks"
+#: The same refusal Extract Method gives a flat record builder (``declarative``).
+REFUSED_FLAT = "declarative_flat"
+#: Statements a flat paragraph holds: it only sets fields.
+_ASSIGNS = frozenset(
+    {"move_statement", "set_statement", "initialize_statement", "string_statement", "END_STRING"}
+)
+#: Control flow a flat paragraph may have: decisions that only read, and their ends.
+_FLAT_CONTROL = frozenset(
+    {"if_header", "else_header", "else_if_header", "END_IF", "evaluate_header", "END_EVALUATE"}
+    | {"when", "when_other"}
+    | _PERIODS
+)
 
 
 @dataclass
@@ -135,6 +148,10 @@ class _Program:
     ends: dict[int, tuple[str, int]] = field(default_factory=dict)
     sealed: list[int] = field(default_factory=list)
     taken: set[str] = field(default_factory=set)
+    #: Header index -> the procedure's body, for :func:`flat` to follow a PERFORM.
+    bodies: dict[int, list[Any]] = field(default_factory=dict)
+    #: Header index -> whether that procedure is flat, once known.
+    flat: dict[int, bool] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -225,6 +242,7 @@ def _program(
         rows=[c.start_point[0] + 1 for c in division.named_children if c.type in _HEADERS],
     )
     program.taken = {name for name, _, _ in program.ranges.order}
+    program.bodies = {program.ranges.at(header): body for _, header, body in procedures}
     if program.name and not program.closed:
         program.sealed = _sealed(program, division, procedures)
     return program
@@ -731,12 +749,65 @@ def paragraph_scope(proc: CobolProcedure) -> Scope:
 
 def refusal(proc: CobolProcedure) -> str | None:
     """Why no paragraph can be written for *proc* at all: a procedure copybook
-    has no program to place it in, or the program no safe place."""
+    has no program to place it in, the program no safe place, or *proc* only
+    sets fields (:func:`flat`)."""
     if not proc.program.name:
         return REFUSED_COPYBOOK
+    if flat(proc):
+        return REFUSED_FLAT
     if placement(proc) is None:
         return REFUSED_PLACEMENT
     return None
+
+
+def flat(proc: CobolProcedure) -> bool:
+    """Whether *proc* only fills fields: every statement a ``MOVE``, ``SET``,
+    ``INITIALIZE``, ``STRING`` or ``CONTINUE``, under ``IF`` / ``EVALUATE``
+    decisions, with at most a ``GO TO`` its own range's exit, a bare ``EXIT``
+    and a ``PERFORM`` (not a loop) of procedures that are flat themselves. A screen's attribute
+    and message setup, or a row's field mapping, earns its CCN one field at a
+    time, so a paragraph lifted out of it moves part of the list and
+    simplifies neither half (Extract Method's ``declarative_flat``). Any other
+    verb is logic. An ``EXEC`` block reads as a ``CONTINUE`` in the tree, so a
+    ``CONTINUE`` on an ``EXEC`` line is logic too."""
+    return _flat_at(proc.program, proc.index, proc.body)
+
+
+def _flat_at(program: _Program, at: int, body: list[Any] | tuple[Any, ...]) -> bool:
+    known = program.flat.get(at)
+    if known is not None:
+        return known
+    # A PERFORM cycle reads as logic until it is proved flat.
+    program.flat[at] = False
+    exec_rows = {e.line - 1 for e in program.execs}
+    program.flat[at] = all(_flat_node(program, at, node, exec_rows) for node in body)
+    return program.flat[at]
+
+
+def _flat_node(program: _Program, at: int, node: Any, exec_rows: set[int]) -> bool:
+    kind = node.type
+    if kind in _ASSIGNS or kind in _FLAT_CONTROL or "comment" in kind:
+        return True
+    if kind == "continue_statement":
+        return node.start_point[0] not in exec_rows
+    if kind == "exit_statement":
+        # A bare EXIT, an ``-EXIT`` paragraph's no-op; EXIT PROGRAM leaves.
+        return (node.text or b"").split() == [b"EXIT"]
+    if kind == "goto_statement":
+        labels = [_label(c) for c in node.named_children if c.type == "label"]
+        return (
+            len(labels) == 1
+            and b"DEPENDING" not in (node.text or b"").upper()
+            and program.ranges.exits_at(at, labels[0])
+        )
+    if kind == "perform_statement_call_proc" and not _has_option(node):
+        target = next((c for c in node.named_children if c.type == "perform_procedure"), None)
+        span = program.ranges._span(target) if target is not None else None
+        return span is not None and all(
+            i in program.bodies and _flat_at(program, i, program.bodies[i])
+            for i in range(span[0], span[1] + 1)
+        )
+    return False
 
 
 def ends_sentence(proc: CobolProcedure, extraction: Extraction) -> bool:
@@ -749,6 +820,7 @@ def ends_sentence(proc: CobolProcedure, extraction: Extraction) -> bool:
 
 __all__ = [
     "REFUSED_COPYBOOK",
+    "REFUSED_FLAT",
     "REFUSED_PLACEMENT",
     "REFUSED_REPEATED",
     "CobolProcedure",
@@ -756,6 +828,7 @@ __all__ = [
     "claim_name",
     "ends_sentence",
     "flagged_procedures",
+    "flat",
     "paragraph_scope",
     "paragraph_spans",
     "placement",
