@@ -116,9 +116,16 @@ REFUSED_PLACEMENT = "no_safe_placement"
 REFUSED_REPEATED = "repeated_blocks"
 #: The same refusal Extract Method gives a flat record builder (``declarative``).
 REFUSED_FLAT = "declarative_flat"
-#: Statements a flat paragraph holds: it only sets fields.
+#: Statements that only set a field: a flat paragraph's decisions guard these.
 _ASSIGNS = frozenset(
     {"move_statement", "set_statement", "initialize_statement", "string_statement", "END_STRING"}
+)
+#: A ``COMPUTE`` that only converts one field (``= FUNCTION NUMVAL-C(X)``)
+#: copies it; any other arithmetic is logic.
+_CONVERSION = re.compile(
+    rb"^COMPUTE\s+[\w-]+(?:\s+OF\s+[\w-]+)?\s*=\s*FUNCTION\s+NUMVAL(?:-C)?\s*"
+    rb"\(\s*[\w-]+(?:\s+OF\s+[\w-]+)?\s*\)(?:\s+END-COMPUTE)?$",
+    re.IGNORECASE,
 )
 #: Control flow a flat paragraph may have: decisions that only read, and their ends.
 _FLAT_CONTROL = frozenset(
@@ -761,19 +768,27 @@ def refusal(proc: CobolProcedure) -> str | None:
 
 
 def flat(proc: CobolProcedure) -> bool:
-    """Whether *proc* only fills fields: every statement a ``MOVE``, ``SET``,
-    ``INITIALIZE``, ``STRING`` or ``CONTINUE``, under ``IF`` / ``EVALUATE``
-    decisions, with at most a ``GO TO`` its own range's exit, a bare ``EXIT``
-    and a ``PERFORM`` (not a loop) of procedures that are flat themselves. A screen's attribute
-    and message setup, or a row's field mapping, earns its CCN one field at a
-    time, so a paragraph lifted out of it moves part of the list and
-    simplifies neither half (Extract Method's ``declarative_flat``). Any other
-    verb is logic. An ``EXEC`` block reads as a ``CONTINUE`` in the tree, so a
-    ``CONTINUE`` on an ``EXEC`` line is logic too."""
-    return _flat_at(proc.program, proc.index, proc.body)
+    """Whether *proc* earns its CCN one field at a time: every statement
+    inside an ``IF`` / ``EVALUATE`` only sets a field (:func:`_flat_node`).
+    Unguarded statements around the decisions (the ``RECEIVE`` before a
+    screen's fields are copied, the ``SEND`` after its attributes are set) add
+    no decision, so they may be anything but a jump. A screen's attribute,
+    message and input setup, or a row's field mapping, is this shape: a
+    paragraph lifted out of it moves part of the list and simplifies neither
+    half (Extract Method's ``declarative_flat``)."""
+    program = proc.program
+    exec_rows = {e.line - 1 for e in program.execs}
+    walk = _walk(proc.body)
+    for k, node in enumerate(proc.body):
+        if node.type in ("goto_statement", "alter_statement") or walk.before[k] > 0:
+            if not _flat_node(program, proc.index, node, exec_rows):
+                return False
+    return True
 
 
 def _flat_at(program: _Program, at: int, body: list[Any] | tuple[Any, ...]) -> bool:
+    """Whether every statement of the procedure at *at* only sets a field: a
+    ``PERFORM`` of it is then a field set too."""
     known = program.flat.get(at)
     if known is not None:
         return known
@@ -790,6 +805,8 @@ def _flat_node(program: _Program, at: int, node: Any, exec_rows: set[int]) -> bo
         return True
     if kind == "continue_statement":
         return node.start_point[0] not in exec_rows
+    if kind == "compute_statement":
+        return _CONVERSION.match(b" ".join((node.text or b"").split())) is not None
     if kind == "exit_statement":
         # A bare EXIT, an ``-EXIT`` paragraph's no-op; EXIT PROGRAM leaves.
         return (node.text or b"").split() == [b"EXIT"]
