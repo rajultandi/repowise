@@ -26,7 +26,8 @@ is.
 
 **Where the paragraph goes.** Inserting a paragraph changes flow when control
 can run off the end of the one before it. A boundary after procedure ``P``
-takes the new paragraph only when ``P`` ends in an unconditional transfer
+(or after the program's opening statements, before its first header) takes
+the new paragraph only when ``P`` ends in an unconditional transfer
 (``GOBACK``, ``STOP RUN``, ``EXIT PROGRAM``, ``GO TO``, ``EXEC CICS RETURN`` /
 ``XCTL`` / ``ABEND``), or when nothing falls through ``P`` (it is not on a
 fall-through chain from the program's entry, a ``GO TO`` / ``ALTER`` /
@@ -632,8 +633,12 @@ def _sealed(
     unsafe = _range_overrun(ranges, division)
     sections = any(kind == "section_header" for _, kind, _ in ranges.order)
     sealed = []
-    for i in range(count):
+    # -1 is the program's opening statements: before its first header, a new
+    # paragraph is safe once they end in a transfer.
+    for i in range(-1, count):
         if i not in program.ends or i in unsafe or _copy_after(program, i):
+            continue
+        if i < 0 and (sections or not terminal.get(i)):
             continue
         # Inside a PERFORM ... THRU range even a terminal procedure is a poor
         # home: the range would hold a paragraph it never runs.
