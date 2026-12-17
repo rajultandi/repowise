@@ -113,6 +113,23 @@ behavior. Spans it cannot prove are dropped, so it under-reports by design.
   offered when it uses a `ref` or `out` name without returning it
   (`by_ref_lost`), or when it awaits and its helper would take or return a
   `Span<T>` or `ReadOnlySpan<T>` (`async_stack_only`).
+- COBOL (`extract_paragraph.py`): the span moves into a new paragraph that
+  the host `PERFORM`s, with no parameters or returns, since paragraphs share
+  WORKING-STORAGE. A span is whole statements at one nesting level, holds no
+  period inside a scope, and has no `GO TO`, `ALTER`, `EXIT`, `GOBACK`, `STOP
+  RUN`, `NEXT SENTENCE`, `COPY` or `EXEC CICS RETURN`, `XCTL` or `ABEND`. The
+  new paragraph goes after a procedure control can never run off: one that
+  ends in an unconditional transfer, or one no fall-through chain, jump,
+  `HANDLE` label or `COPY` reaches and no `PERFORM ... THRU` range runs past.
+  The program's opening statements count when they end in a transfer. A
+  program with `DECLARATIVES` or `ENTRY`, or with no such place, gets no plan
+  (`no_safe_placement`). A paragraph whose decisions only set fields (a
+  screen's attributes, messages or input copies, where each `IF` or `WHEN`
+  guards a `MOVE`, `SET`, `INITIALIZE`, `STRING`, a `NUMVAL` conversion or a
+  `PERFORM` of such a paragraph) is refused as `declarative_flat`, and so is a
+  span that is one of three or more near-identical blocks
+  (`repeated_blocks`). Plans are `medium` confidence, since copybook text is
+  not read.
 - Payoff: a plan the index stops detecting is resolved, with a `payoff`
   outcome. `applied` (Extract Method only) means the target lost at least half
   the predicted complexity and a function the size of the extracted span

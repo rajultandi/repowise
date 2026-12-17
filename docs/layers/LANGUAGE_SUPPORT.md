@@ -102,7 +102,8 @@ DCLGEN members), literal `CALL`, `PERFORM` and CICS `LINK`/`XCTL` targets, JCL
 job steps, BMS mapsets and CICS CSD definitions as entry points. Health measures
 each paragraph and section as a function, and the advisory
 `cobol_unstructured_flow` marker lists paragraphs with `ALTER` or non-structured
-`GO TO`. Details:
+`GO TO`. A complex paragraph gets an Extract Paragraph plan, a span moved into
+a new paragraph and `PERFORM`ed, which is its first step in Fix first. Details:
 [architecture/language-support.md](../architecture/language-support.md#cobol).
 
 ## Extensions and imports
