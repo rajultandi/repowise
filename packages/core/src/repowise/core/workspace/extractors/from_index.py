@@ -210,7 +210,7 @@ def symbols_for_content(ctx: ScanContext, line_count: int) -> list[IndexedSymbol
 
 
 # A Python definition line, wherever it is indented.
-_DEF_LINE_RE = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]", re.MULTILINE)
+_DEF_LINE_RE = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]+(?P<name>\w+)", re.MULTILINE)
 
 
 def _definitions_are_indexed(content: str, symbols: Sequence[IndexedSymbol]) -> bool:
@@ -254,11 +254,11 @@ def extract_http_providers(
         return []
     # Routes before prefixes: ``router_bindings`` scans the whole file, so it
     # is worth paying for only once a route exists to stitch a prefix onto.
+    handlers = [(s, s.start_line, s.name) for s in symbols if s.kind in _HANDLER_KINDS]
     routes = [
-        (symbol, decorator, route)
-        for symbol in symbols
-        if symbol.kind in _HANDLER_KINDS
-        for decorator in _decorators_above(lines, symbol.start_line)
+        (symbol, line, name, decorator, route)
+        for symbol, line, name in handlers + _nested_handlers(ctx.content, symbols)
+        for decorator in _decorators_above(lines, line)
         for route in _routes_in_decorator(decorator)
     ]
     if not routes:
@@ -269,7 +269,7 @@ def extract_http_providers(
 
     out: list[Contract] = []
     seen: set[tuple[str, str]] = set()
-    for symbol, decorator, (var, method, raw_path) in routes:
+    for symbol, line, name, decorator, (var, method, raw_path) in routes:
         if var not in known:
             continue
         path = compose_prefix(prefixes.get(var, ""), raw_path)
@@ -280,16 +280,40 @@ def extract_http_providers(
         seen.add(key)
         framework = "flask" if _is_route_head(decorator) else "fastapi"
         contract = build_provider_contract(
-            ctx, method=method, path_raw=path, framework=framework, line=symbol.start_line
+            ctx, method=method, path_raw=path, framework=framework, line=line
         )
         if contract is not None:
             contract.meta[EXTRACTION_LAYER_KEY] = LAYER_INDEX
-            contract.meta["handler"] = symbol.name
+            contract.meta["handler"] = name
             # Bound here rather than by line: this path found the route *by*
             # walking up from the handler's own span, so the symbol is known
             # exactly and no lookahead rule needs to re-derive it.
             contract.symbol_id = symbol.symbol_id
             out.append(contract)
+    return out
+
+
+def _nested_handlers(
+    content: str, symbols: Sequence[IndexedSymbol]
+) -> list[tuple[IndexedSymbol, int, str]]:
+    """``(enclosing symbol, def line, name)`` for each ``def`` with no row of its own.
+
+    The parser records a closure as part of the function it is written in, so a
+    route declared inside an app factory (``create_app``) has no symbol to walk
+    up from. Its decorators are read above its own ``def`` line, and the route
+    is bound to the innermost indexed symbol around it.
+    """
+    starts = {s.start_line for s in symbols}
+    out: list[tuple[IndexedSymbol, int, str]] = []
+    for m in _DEF_LINE_RE.finditer(content):
+        line = content.count("\n", 0, m.start()) + 1
+        if line in starts:
+            continue
+        around = [
+            s for s in symbols if s.kind in _HANDLER_KINDS and s.start_line < line <= s.end_line
+        ]
+        if around:
+            out.append((max(around, key=lambda s: s.start_line), line, m.group("name")))
     return out
 
 

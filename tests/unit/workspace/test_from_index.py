@@ -431,3 +431,61 @@ class TestAgainstARealIndex:
         # the index pass produced no routes for.
         ids = _ids(self._extract_all(path, index))
         assert "http::GET::/snapshots/{param}/chat/added" in ids
+
+
+FACTORY_PY = '''\
+from fastapi import APIRouter, FastAPI
+
+app = FastAPI()
+
+
+@app.get("/top")
+def top() -> None: ...
+
+
+def create_app():
+    application = FastAPI()
+    v1 = APIRouter(prefix="/v1")
+
+    # @application.get("/commented")
+    def helper() -> None: ...
+
+    @application.get("/health")
+    def health() -> None: ...
+
+    @v1.post("/items")
+    async def create_item() -> None: ...
+
+    return application
+'''
+
+
+class TestRoutesInsideAFactory:
+    """A route declared inside ``create_app()`` has no symbol row of its own:
+    the parser records the closure as part of ``create_app``."""
+
+    @pytest.fixture
+    async def repo(self, tmp_path: Path):
+        (tmp_path / "main.py").write_text(FACTORY_PY, encoding="utf-8")
+        index = await make_repo_index(tmp_path, {"main.py": _parse_symbols("main.py", FACTORY_PY)})
+        yield tmp_path, index
+        await index.close()
+
+    async def test_routes_inside_the_factory_are_found_beside_module_level_ones(
+        self, repo
+    ) -> None:
+        path, index = repo
+        from repowise.core.workspace.extractors import HttpExtractor
+        from repowise.core.workspace.extractors.base import make_exclude_predicate
+
+        contracts = HttpExtractor().extract(path, "backend", make_exclude_predicate(), None, index)
+        providers = {c.contract_id: c for c in contracts if c.role == "provider"}
+        assert set(providers) == {
+            "http::GET::/top",
+            "http::GET::/health",
+            "http::POST::/v1/items",
+        }
+        health = providers["http::GET::/health"]
+        assert health.meta[EXTRACTION_LAYER_KEY] == LAYER_INDEX
+        assert health.meta["handler"] == "health"
+        assert health.symbol_id == "main.py::create_app"
