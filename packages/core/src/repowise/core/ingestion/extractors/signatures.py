@@ -232,6 +232,9 @@ def build_signature(
         # The return type is on the function value, not on the binding.
         value = _bound_function_value(def_node, name, src)
         return f"{name}{params_text}{_ret(('return_type',), value) if value else ''}"
+    if language == "ruby" and params_text and not params_text.startswith("("):
+        # Ruby may leave the parentheses out: ``def add a, b``.
+        params_text = f"({params_text})"
     # Fallback
     return f"{name}{params_text}"
 

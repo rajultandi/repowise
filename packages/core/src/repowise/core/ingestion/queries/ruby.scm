@@ -12,6 +12,7 @@
 
 (singleton_method
   name: [(identifier) (operator) (setter)] @symbol.name
+  parameters: (method_parameters)? @symbol.params
 ) @symbol.def
 
 (class

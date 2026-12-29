@@ -141,3 +141,27 @@ def test_operator_and_setter_methods_are_symbols(parser: ASTParser) -> None:
     assert names.count("[]") == 2  # the instance and the singleton method
     ids = {s.id for s in methods}
     assert {"lib/v.rb::V::==", "lib/v.rb::V::[]=", "lib/v.rb::V::name="} <= ids
+
+
+def test_signature_keeps_every_declared_parameter(parser: ASTParser) -> None:
+    source = (
+        b"class Tax\n"
+        b"  def self.rate(country, year = 2026); end\n"
+        b"  def self.zero; end\n"
+        b"  def self.split amount, *parts; end\n"
+        b"  def self.[](code); end\n"
+        b"  def add amount, note: nil; end\n"
+        b"  def total(rows); end\n"
+        b"  def reset; end\n"
+        b"end\n"
+    )
+    result = parser.parse_file(_make_file_info("lib/tax.rb", "ruby"), source)
+    assert [s.signature for s in result.symbols if s.parent_name == "Tax"] == [
+        "rate(country, year = 2026)",
+        "zero",
+        "split(amount, *parts)",
+        "[](code)",
+        "add(amount, note: nil)",
+        "total(rows)",
+        "reset",
+    ]
